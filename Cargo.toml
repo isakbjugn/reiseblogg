@@ -8,6 +8,7 @@ rust-version = "1.96"
 aws-sdk-s3 = { version = "1.144.0", default-features = false, features = ["rt-tokio"] }
 axum = { version = "0.8.9", features = ["form", "json"] }
 chrono = "0.4"
+chrono-tz = "0.10"
 dotenvy = "0.15.7"
 governor = "0.6"
 minijinja = { version = "2.22.0", features = ["loader"] }

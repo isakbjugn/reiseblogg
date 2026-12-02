@@ -9,7 +9,8 @@ use std::sync::Arc;
 use axum::extract::{Form, Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono_tz::Europe;
 use minijinja::context;
 use serde::Deserialize;
 use sqlx::Error;
@@ -29,10 +30,12 @@ use crate::{AppState, db_feil, markdown, redirect, rendre};
 /// selekt-ert, så radene har ingenting som kan lekke ut.
 impl PostVisning {
     fn fra_rad(rad: PostRad) -> Self {
-        // Bevisst UTC: datoen brukes bare til visning, og `published_at` settes
-        // med `now()` ved publisering (steg 4). Om datodriften irriterer, er
-        // `chrono-tz` (Europe/Oslo) den naturlige løsningen.
-        let dato = rad.published_at.format("%Y-%m-%d").to_string();
+        // Vi lagrer UTC, men viser Oslo-datoen: en post publisert 00:30 norsk tid
+        // skal stå på den norske datoen, ikke dagen før (som UTC-visning ville
+        // gitt). `oslo_dato` konverterer med `chrono-tz`, som tidligere bare var
+        // flagget som «om datodriften irriterer» – å la brukeren velge klokkeslett
+        // gjorde den nødvendig.
+        let dato = oslo_dato(rad.published_at);
         Self {
             slug: rad.slug,
             tittel: rad.title,
@@ -83,6 +86,25 @@ fn norsk_dato(iso: &str) -> String {
         Some((år, måned, dag)) => format!("{}. {} {}", dag, maned_navn(måned), år),
         None => iso.to_string(),
     }
+}
+
+/// Publiseringsdato som ISO-dag (`YYYY-MM-DD`) i norsk tid.
+///
+/// Se kommentaren i `fra_rad` for hvorfor vi konverterer til Oslo framfor å
+/// formatere `DateTime<Utc>` direkte.
+fn oslo_dato(dt: DateTime<Utc>) -> String {
+    dt.with_timezone(&Europe::Oslo).format("%Y-%m-%d").to_string()
+}
+
+/// `2026-08-02T00:30` (norsk lokal tid, som `<input type="datetime-local">`
+/// sender) → `DateTime<Utc>`. `None` hvis formen er feil eller tidspunktet ikke
+/// finnes (hullet sommer-tid lager rundt 02:30 i mars).
+fn parse_oslo_dato(s: &str) -> Option<DateTime<Utc>> {
+    let lokal = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok()?;
+    lokal
+        .and_local_timezone(Europe::Oslo)
+        .earliest()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 /// Forsiden: postliste med sammendrag.
@@ -155,7 +177,7 @@ pub async fn vis_post(
     // Autorisasjonen er flat: enhver innlogget forfatter kan endre og slette.
     // Templaten bruker listen for å vise «Rediger»/«Slett» – utlogget er den tom.
     let actions: Vec<&str> = if author.is_some() {
-        vec!["endre", "slett"]
+        vec!["endre", "dato", "slett"]
     } else {
         vec![]
     };
@@ -308,6 +330,13 @@ pub struct PostSkjema {
     pub tittel: String,
     pub innhold: String,
     pub handling: Option<String>,
+}
+
+/// Skjemaet fra «Endre dato»-siden. Bare ett felt: publiseringsdatoen som
+/// `datetime-local`-streng (`YYYY-MM-DDTHH:MM`, norsk tid).
+#[derive(Deserialize)]
+pub struct DatoSkjema {
+    pub dato: String,
 }
 
 const NY_POST_MAL: &str = "Skriv her.\n\n\
@@ -514,6 +543,101 @@ pub async fn publiser_post(
     Ok(redirect(&format!("/post/{slug}")))
 }
 
+/// GET /dato/{slug} – skjema for å endre publiseringsdatoen på en publisert post.
+///
+/// Krever innlogging, som «Rediger». En kladd har ingen publiseringsdato og
+/// redirectes til kladd-visningen framfor å vise et skjema som ikke kan lagres.
+/// Datofeltet forhåndsfylles med dagens `published_at` i norsk tid.
+pub async fn endre_dato(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    author: Option<AuthenticatedAuthor>,
+) -> Result<Response, StatusCode> {
+    if author.is_none() {
+        return Ok(redirect("/logg-inn"));
+    }
+
+    let rad = db_get_post(&slug, &state.db).await.map_err(|e| match e {
+        Error::RowNotFound => StatusCode::NOT_FOUND,
+        e => db_feil(e),
+    })?;
+
+    let Some(published_at) = rad.published_at else {
+        return Ok(redirect(&format!("/kladd/{slug}")));
+    };
+
+    let verdi = published_at
+        .with_timezone(&Europe::Oslo)
+        .format("%Y-%m-%dT%H:%M")
+        .to_string();
+
+    let html = rendre(
+        &state,
+        "dato.html",
+        context! {
+            slug => rad.slug,
+            tittel => rad.title,
+            verdi => verdi,
+            feil => "",
+            paalogget => true,
+        },
+    )?;
+    Ok(html.into_response())
+}
+
+/// POST /dato/{slug} – lagrer ny publiseringsdato.
+///
+/// Parser norsk lokal tid og lagrer som UTC, via `db_sett_publisert` (som setter
+/// `published_at` til en vilkårlig verdi – «endre dato» er bare å sette den til
+/// et annet tidspunkt). Ugyldig input viser skjemaet på nytt med feilmelding,
+/// framfor å skrive en ugyldig verdi i databasen.
+pub async fn oppdater_dato(
+    State(state): State<Arc<AppState>>,
+    Path(slug): Path<String>,
+    author: Option<AuthenticatedAuthor>,
+    Form(skjema): Form<DatoSkjema>,
+) -> Result<Response, StatusCode> {
+    let Some(author) = author else {
+        return Ok(redirect("/logg-inn"));
+    };
+
+    // Hent posten først: vi trenger tittelen til en eventuell feil-visning, og en
+    // kladd har ingen publiseringsdato å endre – den hører hjemme i editoren.
+    // Samme vakt som i `endre_dato`, så en direkte POST ikke publiserer en kladd
+    // via en bakdør (og vi slipper å hente posten to ganger).
+    let rad = db_get_post(&slug, &state.db).await.map_err(|e| match e {
+        Error::RowNotFound => StatusCode::NOT_FOUND,
+        e => db_feil(e),
+    })?;
+    if rad.published_at.is_none() {
+        return Ok(redirect(&format!("/kladd/{slug}")));
+    }
+
+    let Some(dato) = parse_oslo_dato(&skjema.dato) else {
+        let html = rendre(
+            &state,
+            "dato.html",
+            context! {
+                slug => rad.slug,
+                tittel => rad.title,
+                verdi => skjema.dato,
+                feil => "Ugyldig dato. Bruk formatet ÅÅÅÅ-MM-DD TT:MM.",
+                paalogget => true,
+            },
+        )?;
+        return Ok(html.into_response());
+    };
+
+    db_sett_publisert(&slug, Some(dato), author.id, &state.db)
+        .await
+        .map_err(|e| match e {
+            Error::RowNotFound => StatusCode::NOT_FOUND,
+            e => db_feil(e),
+        })?;
+
+    Ok(redirect(&format!("/post/{slug}")))
+}
+
 /// GET /slett/{slug} – bekreftelsesside før sletting. Ren HTML, ingen JavaScript:
 /// sletting er irreversibelt, så et ekstra klikk er billig forsikring.
 pub async fn slett_bekreft(
@@ -604,5 +728,26 @@ mod tests {
         assert_eq!(slugifiser(""), "innlegg");
         assert_eq!(slugifiser("..."), "innlegg");
         assert_eq!(slugifiser("  ––  "), "innlegg");
+    }
+
+    #[test]
+    fn oslo_dato_viser_norsk_dato() {
+        // 22:30 UTC = 00:30 neste dag i Oslo (sommertid, +2).
+        let dt: DateTime<Utc> = "2026-08-01T22:30:00Z".parse().unwrap();
+        assert_eq!(oslo_dato(dt), "2026-08-02");
+    }
+
+    #[test]
+    fn parse_oslo_dato_runder_tur() {
+        // Sommertid: 00:30 i Oslo er 22:30 UTC dagen før.
+        let utc = parse_oslo_dato("2026-08-02T00:30").unwrap();
+        assert_eq!(oslo_dato(utc), "2026-08-02");
+        assert_eq!(utc.to_rfc3339(), "2026-08-01T22:30:00+00:00");
+    }
+
+    #[test]
+    fn parse_oslo_dato_avviser_rar_input() {
+        assert!(parse_oslo_dato("tull").is_none());
+        assert!(parse_oslo_dato("2026-08-02").is_none()); // mangler klokkeslett
     }
 }

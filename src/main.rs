@@ -175,6 +175,7 @@ async fn main() {
         .route("/kladd/{slug}", get(poster::vis_kladd))
         .route("/rediger/{slug}", get(poster::rediger_post).post(poster::oppdater_post))
         .route("/slett/{slug}", get(poster::slett_bekreft).post(poster::slett_post))
+        .route("/dato/{slug}", get(poster::endre_dato).post(poster::oppdater_dato))
         .route("/publiser/{slug}", post(poster::publiser_post))
         .route("/media", get(media::vis_media_start).post(media::create_media))
         .route("/media/{id}", get(media::vis_media))
