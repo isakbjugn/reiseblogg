@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+
+{% block tittel %}Endre dato – {{ tittel }} – Sør-Amerika{% endblock %}
+
+{% block innhold %}
+  <h1>Endre publiseringsdato</h1>
+  <p>For «{{ tittel }}». Datoen vises på innlegget og styrer rekkefølgen i arkivet.</p>
+
+  {# Datoen tolkes som norsk tid (Europe/Oslo) og lagres som UTC – samme modell som
+     resten av publiseringen. Et vanlig POST-skjema: fungerer uten JavaScript, og
+     SameSite=Lax-cookie-en stopper kryss-nettside-POST (CSRF), som slett.html. #}
+  <form class="logginn" method="post" action="/dato/{{ slug }}">
+    <label for="dato">Publiseringsdato (norsk tid)</label>
+    <input id="dato" name="dato" type="datetime-local" value="{{ verdi }}" step="60" required autofocus />
+    {% if feil %}<p class="feil" role="alert">{{ feil }}</p>{% endif %}
+    <div class="knapperad">
+      <button type="submit">Lagre</button>
+      <a href="/post/{{ slug }}" class="sekundaer">Avbryt</a>
+    </div>
+  </form>
+{% endblock %}
